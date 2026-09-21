@@ -110,6 +110,16 @@ metadata compression.
 @item strip
 If enabled, strip all Dolby Vision metadata (configuration record + RPU data
 blocks) from the stream.
+@item convert
+Which Dolby Vision profile conversion to apply.
+@table @samp
+@item none
+Do not convert the profile. This is the default.
+@item p81
+Convert profile 7 to profile 8.1. The enhancement layer is discarded, profile
+7 FEL mapping is replaced by identity mapping, and the RPU and configuration
+record are rewritten for an HDR10-compatible base layer.
+@end table
 @item compression
 Which compression level to enable.
 @table @samp
@@ -148,6 +158,10 @@ UNSPEC62 (RPU) is dropped.
 @item el_rpu
 Enhancement layer with the RPU NAL kept verbatim. Same as @samp{el}, but the
 UNSPEC62 RPU NALs are also emitted alongside the unwrapped EL NALs.
+@item rpu
+Extract only the RPU NAL using Annex B framing and preserve its timestamps.
+This can also extract the RPU from the enhancement track of a dual-track
+source. Packets without an RPU yield no output.
 @end table
 @end table
 
