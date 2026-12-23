@@ -4098,6 +4098,10 @@ static int matroska_parse_block_additional(MatroskaDemuxContext *matroska,
                     return res;
                 }
 
+                uint8_t *t35 = av_packet_new_side_data(pkt, AV_PKT_DATA_HDR10_PLUS_ITU_T35, size);
+                if (!t35)
+                    return AVERROR(ENOMEM);
+                memcpy(t35, data, size);
                 break;
             }
             case ITU_T_T35_PROVIDER_CODE_SMPTE: {
