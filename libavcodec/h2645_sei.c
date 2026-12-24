@@ -355,6 +355,7 @@ int ff_h2645_sei_ctx_replace(H2645SEI *dst, const H2645SEI *src)
     }
     dst->itut_t35.aom_film_grain.enable = src->itut_t35.aom_film_grain.enable;
 
+    dst->alternative_transfer  = src->alternative_transfer;
     dst->ambient_viewing_environment = src->ambient_viewing_environment;
     dst->mastering_display     = src->mastering_display;
     dst->content_light         = src->content_light;
@@ -513,6 +514,18 @@ static int h2645_sei_to_side_data(AVCodecContext *avctx, H2645SEI *sei,
     }
 
     return 0;
+}
+
+int ff_h2645_sei_hdr_to_frame(AVFrame *frame, const H2645SEI *sei,
+                              AVCodecContext *avctx)
+{
+    H2645SEI hdr = {
+        .mastering_display = sei->mastering_display,
+        .content_light     = sei->content_light,
+    };
+
+    return h2645_sei_to_side_data(avctx, &hdr,
+                                  &frame->side_data, &frame->nb_side_data);
 }
 
 int ff_h2645_sei_to_frame(AVFrame *frame, H2645SEI *sei,

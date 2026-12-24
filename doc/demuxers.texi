@@ -66,6 +66,13 @@ This demuxer is used to demux ASF files and MMS network streams.
 Do not try to resynchronize by looking for a certain optional start code.
 @end table
 
+@section astc
+
+ASTC (Adaptive Scalable Texture Compression) demuxer.
+
+This demuxer reads the 16-byte @file{.astc} header, hands it to the decoder as
+extradata, and emits the compressed image as a single packet.
+
 @anchor{concat}
 @section concat
 
@@ -235,6 +242,15 @@ expressed in microseconds. The duration metadata is only set if it is known
 based on the concat file.
 The default is 0.
 
+@item chapter_per_file
+If set to 1, add a chapter for each file, named after the @code{title}
+metadata of the file or, failing that, its file name, and carrying the rest
+of the file's metadata. The files are opened in order when the script is read
+to learn their durations, stopping after the first file whose duration is
+unknown, which gets the last chapter; when all durations are known, this also
+makes the total duration known and the output seekable.
+The default is 0.
+
 @end table
 
 @subsection Examples
@@ -284,6 +300,7 @@ This demuxer accepts the following option:
 Default 16-byte key, in hex, to decrypt files encrypted using ISO Common Encryption (CENC/AES-128 CTR; ISO/IEC 23001-7).
 
 @item cenc_decryption_keys
+@itemx decryption_keys
 Dictionary of 16-byte key ID => 16-byte key, both in hex, to decrypt files encrypted using ISO Common Encryption
 (CENC/AES-128 CTR; ISO/IEC 23001-7).
 
@@ -554,7 +571,9 @@ The id field is set to the bitrate variant index number. By setting
 the discard flags on AVStreams (by pressing 'a' or 'v' in ffplay),
 the caller can decide which variant streams to actually receive.
 The total bitrate of the variant that the stream belongs to is
-available in a metadata key named "variant_bitrate".
+available in a metadata key named "variant_bitrate". It is unset when
+the stream is shared by variants with different bitrates. The value is
+always available in the corresponding program's metadata.
 
 It accepts the following options:
 
@@ -594,6 +613,11 @@ Enabled by default for HTTP/1.1 servers.
 @item http_seekable
 Use HTTP partial requests for downloading HTTP segments.
 0 = disable, 1 = enable, -1 = auto, Default is auto.
+
+@item decryption_keys
+Set CENC decryption keys for MOV/MP4 segments as a colon-separated list of
+@code{key_id=key} pairs. Both values are 16 bytes in hexadecimal. An explicit
+@code{decryption_keys} entry in @option{seg_format_options} takes precedence.
 
 @item seg_format_options
 Set options for the demuxer of media segments using a list of key=value pairs separated by @code{:}.
@@ -728,6 +752,39 @@ ffmpeg -framerate 10 -pattern_type glob -i "*.png" out.mkv
 @end example
 @end itemize
 
+@section jpeg_mpf
+
+JPEG Multi-Picture Format demuxer.
+
+Exposes each JPEG image stored in a CIPA DC-007 MP file as a separate stream,
+in the order of the MP Entries, with the First Individual Image flagged as the
+default stream. If the file contains an ISO 21496-1 gain map, as is the case
+for JPEG Ultra HDR, the primary image and the gain map are linked by a
+@samp{gain_map} stream group, and the gain map parameters are exported as
+frame side data by the decoder.
+
+Images of any other type (e.g. large thumbnails or multi-view images) are
+exposed as additional streams.
+
+This demuxer accepts the following options, which behave like the options of
+the same name of the @samp{image2} demuxer:
+@table @option
+@item framerate
+Set the frame rate of the video streams. The default is 25.
+@item loop
+If set to 1, loop over the images in the file. The default is 0. This requires
+seekable input.
+@end table
+
+@section ktx
+
+Khronos Texture 1.0 demuxer for ASTC textures.
+
+This demuxer reads the KTX 1.0 header and maps the ASTC GL internal format to
+the block footprint the decoder needs, so only files using the ASTC formats
+are accepted. A @code{KTXorientation} key is preserved as stream display
+metadata, and the texture is emitted as a single packet.
+
 @section libgme
 
 The Game Music Emu library is a collection of video game music file emulators.
@@ -837,6 +894,30 @@ The default value is STEREO.
 Set the sample rate for libopenmpt to output.
 Range is from 1000 to INT_MAX. The value default is 48000.
 @end table
+
+@section mmttlv
+
+Demuxer for MMT protocol over TLV packets (MMT/TLV). The MMT transport is
+defined in ARIB STD-B60 and the TLV packet framing in ARIB STD-B32.
+Uncompressed IPv4/IPv6 UDP packets and all ARIB compressed-header context types
+@code{0x20}, @code{0x21}, @code{0x60}, and @code{0x61} are accepted.
+NTP contexts are identified from their full compressed headers and ignored
+together with their subsequent compressed packets.
+The demuxer supports H.264/AVC, HEVC, AAC-LATM, raw AAC, raw MPEG-4 ALS,
+and @code{stpp} assets carrying uncompressed ARIB-TTML text subtitles.
+Unsupported audio and subtitle combinations are exposed as binary-data
+streams instead of being discarded.
+Application and general-data assets @code{aapp}, @code{asgd}, and @code{aagd}
+are emitted as binary-data streams while preserving each MFU boundary,
+including aggregated MFUs. Packet strings metadata contains
+@code{mmt.packet_id}, @code{mmt.mpu_sequence_number}, and @code{mmt.timed}.
+Timed MFUs also contain @code{mmt.movie_fragment_sequence_number},
+@code{mmt.sample_number}, @code{mmt.offset}, @code{mmt.priority}, and
+@code{mmt.dependency_counter}; non-timed MFUs contain @code{mmt.item_id}.
+ARIB-TTML resource MFUs are emitted on a dependent binary-data stream with
+@code{mmt.subtitle.*} packet metadata. Unknown asset types, unparsed MMTP
+payloads, MPU metadata, and FEC repair payloads are preserved on binary-data
+streams. TLV-SI packets are exposed in the same way.
 
 @anchor{mccdec}
 @section mcc
@@ -978,6 +1059,10 @@ ffmpeg -activation_bytes 1CEB00DA -i test.aax -vn -c:a copy output.mp4
 
 MPEG-2 transport stream demuxer.
 
+The demuxer recognizes ARIB STD-B24 caption and superimpose data wrapped in an
+ID3 @code{PRIV} frame owned by @code{aribb24.js}. Such streams are exposed as
+ARIB caption subtitle streams instead of timed metadata.
+
 This demuxer accepts the following options:
 @table @option
 @item resync_size
@@ -1008,7 +1093,7 @@ streams move to different PIDs. Default value is 0.
 
 @item max_packet_size
 Set maximum size, in bytes, of packet emitted by the demuxer. Payloads above this size
-are split across multiple packets. Range is 1 to INT_MAX/2. Default is 204800 bytes.
+are split across multiple packets. Range is 184 to INT_MAX/2. Default is 204800 bytes.
 @end table
 
 @section mpjpeg

@@ -1,3 +1,7 @@
+FATE_LIBAVCODEC-$(CONFIG_AC3DSP) += fate-ac3-bit-allocation
+fate-ac3-bit-allocation: libavcodec/tests/ac3$(EXESUF)
+fate-ac3-bit-allocation: CMD = run libavcodec/tests/ac3$(EXESUF)
+
 FATE_LIBAVCODEC-$(CONFIG_AV1_VAAPI_ENCODER) += fate-av1-levels
 fate-av1-levels: libavcodec/tests/av1_levels$(EXESUF)
 fate-av1-levels: CMD = run libavcodec/tests/av1_levels$(EXESUF)
@@ -12,6 +16,10 @@ FATE_LIBAVCODEC-yes += fate-avpacket
 fate-avpacket: libavcodec/tests/avpacket$(EXESUF)
 fate-avpacket: CMD = run libavcodec/tests/avpacket$(EXESUF)
 fate-avpacket: CMP = null
+
+FATE_LIBAVCODEC-yes += fate-packet-side-data-handle
+fate-packet-side-data-handle: libavcodec/tests/packet_side_data_handle$(EXESUF)
+fate-packet-side-data-handle: CMD = run libavcodec/tests/packet_side_data_handle$(EXESUF)
 
 FATE_LIBAVCODEC-yes += fate-bitstream-be
 fate-bitstream-be: libavcodec/tests/bitstream_be$(EXESUF)
@@ -33,6 +41,16 @@ fate-celp_math: libavcodec/tests/celp_math$(EXESUF)
 fate-celp_math: CMD = run libavcodec/tests/celp_math$(EXESUF)
 fate-celp_math: CMP = null
 
+FATE_LIBAVCODEC-$(CONFIG_DOVI_RPU_BSF) += fate-dovi-rpu
+fate-dovi-rpu: libavcodec/tests/dovi_rpu$(EXESUF)
+fate-dovi-rpu: CMD = run libavcodec/tests/dovi_rpu$(EXESUF)
+fate-dovi-rpu: CMP = null
+
+FATE_LIBAVCODEC-$(CONFIG_DOVI_SPLIT_BSF) += fate-dovi-split
+fate-dovi-split: libavcodec/tests/dovi_split$(EXESUF)
+fate-dovi-split: CMD = run libavcodec/tests/dovi_split$(EXESUF)
+fate-dovi-split: CMP = null
+
 FATE_LIBAVCODEC-yes += fate-codec_desc
 fate-codec_desc: libavcodec/tests/codec_desc$(EXESUF)
 fate-codec_desc: CMD = run libavcodec/tests/codec_desc$(EXESUF)
@@ -42,6 +60,11 @@ FATE_LIBAVCODEC-$(CONFIG_GOLOMB) += fate-golomb
 fate-golomb: libavcodec/tests/golomb$(EXESUF)
 fate-golomb: CMD = run libavcodec/tests/golomb$(EXESUF)
 fate-golomb: CMP = null
+
+FATE_LIBAVCODEC-$(CONFIG_HEVCPARSE) += fate-h2645-parse
+fate-h2645-parse: libavcodec/tests/h2645_parse$(EXESUF)
+fate-h2645-parse: CMD = run libavcodec/tests/h2645_parse$(EXESUF)
+fate-h2645-parse: CMP = null
 
 FATE_LIBAVCODEC-$(CONFIG_DXV_ENCODER) += fate-hashtable
 fate-hashtable: libavcodec/tests/hashtable$(EXESUF)
@@ -91,6 +114,10 @@ fate-rangecoder: libavcodec/tests/rangecoder$(EXESUF)
 fate-rangecoder: CMD = run libavcodec/tests/rangecoder$(EXESUF)
 fate-rangecoder: CMP = null
 
+FATE_LIBAVCODEC-$(CONFIG_SNOW_ENCODER) += fate-snow-dwt
+fate-snow-dwt: libavcodec/tests/snowenc$(EXESUF)
+fate-snow-dwt: CMD = run libavcodec/tests/snowenc$(EXESUF)
+
 FATE_LIBAVCODEC-yes += fate-mathops
 fate-mathops: libavcodec/tests/mathops$(EXESUF)
 fate-mathops: CMD = run libavcodec/tests/mathops$(EXESUF)
@@ -105,6 +132,11 @@ fate-libavcodec-avcodec: libavcodec/tests/avcodec$(EXESUF)
 fate-libavcodec-avcodec: CMD = run libavcodec/tests/avcodec$(EXESUF)
 fate-libavcodec-avcodec: CMP = null
 
+FATE_LIBAVCODEC-$(CONFIG_MEDIACODEC) += fate-mediacodec
+fate-mediacodec: libavcodec/tests/mediacodec$(EXESUF)
+fate-mediacodec: CMD = run libavcodec/tests/mediacodec$(EXESUF)
+fate-mediacodec: CMP = null
+
 FATE_LIBAVCODEC-$(call ALLYES, MJPEG_ENCODER) += fate-libavcodec-huffman
 fate-libavcodec-huffman: libavcodec/tests/mjpegenc_huffman$(EXESUF)
 fate-libavcodec-huffman: CMD = run libavcodec/tests/mjpegenc_huffman$(EXESUF)
@@ -113,6 +145,24 @@ fate-libavcodec-huffman: CMP = null
 FATE_LIBAVCODEC-yes += fate-libavcodec-htmlsubtitles
 fate-libavcodec-htmlsubtitles: libavcodec/tests/htmlsubtitles$(EXESUF)
 fate-libavcodec-htmlsubtitles: CMD = run libavcodec/tests/htmlsubtitles$(EXESUF)
+
+FATE_SAMPLES_ENC_RECON-$(call DEMDEC, H264, H264, H264_PARSER SNOW_ENCODER SNOW_DECODER SWSCALE) += fate-enc-recon-snow-97 fate-enc-recon-snow-53
+fate-enc-recon-snow-97: CMD = run tools/enc_recon_frame_test$(EXESUF) $(TARGET_SAMPLES)/h264-conformance/SVA_NL2_E.264 snow pred=dwt97
+fate-enc-recon-snow-53: CMD = run tools/enc_recon_frame_test$(EXESUF) $(TARGET_SAMPLES)/h264-conformance/SVA_NL2_E.264 snow pred=dwt53
+$(FATE_SAMPLES_ENC_RECON-yes): tools/enc_recon_frame_test$(EXESUF)
+$(FATE_SAMPLES_ENC_RECON-yes): CMP = null
+FATE_EXTERN-yes += $(FATE_SAMPLES_ENC_RECON-yes)
+fate-enc-recon: $(FATE_SAMPLES_ENC_RECON-yes)
+
+FATE_LIBAVCODEC-$(CONFIG_TTML_DECODER) += fate-libavcodec-ttml
+fate-libavcodec-ttml: libavcodec/tests/ttml$(EXESUF)
+fate-libavcodec-ttml: CMD = run libavcodec/tests/ttml$(EXESUF)
+fate-libavcodec-ttml: CMP = null
+
+FATE_LIBAVCODEC-$(CONFIG_LIBARCDAV3A_DECODER) += fate-libarcdav3a
+fate-libarcdav3a: libavcodec/tests/libarcdav3a$(EXESUF)
+fate-libarcdav3a: CMD = run libavcodec/tests/libarcdav3a$(EXESUF)
+fate-libarcdav3a: CMP = null
 
 FATE-$(CONFIG_AVCODEC) += $(FATE_LIBAVCODEC-yes)
 fate-libavcodec: $(FATE_LIBAVCODEC-yes)

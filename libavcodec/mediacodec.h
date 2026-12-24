@@ -73,15 +73,40 @@ void av_mediacodec_default_free(AVCodecContext *avctx);
 typedef struct MediaCodecBuffer AVMediaCodecBuffer;
 
 /**
+ * Return the presentation timestamp assigned to a MediaCodec output buffer.
+ *
+ * The timestamp is the original `MediaCodec.BufferInfo#presentationTimeUs`
+ * value and is not affected by later AVFrame timestamp correction.
+ *
+ * @param buffer the MediaCodec output buffer
+ * @param presentation_time_us receives the timestamp in microseconds
+ * @return 0 on success, < 0 otherwise
+ */
+int av_mediacodec_get_buffer_timestamp(const AVMediaCodecBuffer *buffer,
+                                       int64_t *presentation_time_us);
+
+/**
+ * Release a MediaCodec output buffer and report whether it was submitted to
+ * the codec. Buffers invalidated by a decoder flush are consumed without being
+ * submitted because their output generation no longer exists.
+ *
+ * @param buffer the MediaCodec output buffer
+ * @param render 1 to render the buffer to the surface or 0 to discard it
+ * @return 1 if submitted, 0 if already released or invalidated, < 0 on error
+ */
+int av_mediacodec_release_buffer_status(AVMediaCodecBuffer *buffer, int render);
+
+/**
  * Release a MediaCodec buffer and render it to the surface that is associated
  * with the decoder. This function should only be called once on a given
- * buffer, once released the underlying buffer returns to the codec, thus
- * subsequent calls to this function will have no effect.
+ * buffer: once released, the underlying buffer returns to the codec and the
+ * caller no longer owns it.
  *
  * @param buffer the buffer to render
  * @param render 1 to release and render the buffer to the surface or 0 to
  * discard the buffer
- * @return 0 on success, < 0 otherwise
+ * @return 0 on success, < 0 otherwise. AVERROR(ENOENT) if render is nonzero
+ * and the buffer was already released or invalidated by a codec flush.
  */
 int av_mediacodec_release_buffer(AVMediaCodecBuffer *buffer, int render);
 
@@ -94,7 +119,8 @@ int av_mediacodec_release_buffer(AVMediaCodecBuffer *buffer, int render);
  *
  * @param buffer the buffer to render
  * @param time timestamp in nanoseconds of when to render the buffer
- * @return 0 on success, < 0 otherwise
+ * @return 0 on success, < 0 otherwise. AVERROR(ENOENT) if the buffer was
+ * already released or invalidated by a codec flush.
  *
  * [0]: https://developer.android.com/reference/android/media/MediaCodec#releaseOutputBuffer(int,%20long)
  */

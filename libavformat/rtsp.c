@@ -197,30 +197,69 @@ static void get_word(char *buf, int buf_size, const char **pp)
     get_word_until_chars(buf, buf_size, SPACE_CHARS, pp);
 }
 
-/** Parse a string p in the form of Range:npt=xx-xx, and determine the start
- *  and end time.
- *  Used for seeking in the rtp stream.
+static int rtsp_parse_clock_time(const char *value, int64_t *time)
+{
+    size_t length = strlen(value);
+
+    if (length < 16 || value[8] != 'T' || value[length - 1] != 'Z')
+        return AVERROR(EINVAL);
+    return av_parse_time(time, value, 0);
+}
+
+/**
+ * Parse an RTSP NPT or UTC clock range and determine its start and end time.
  */
-static void rtsp_parse_range_npt(const char *p, int64_t *start, int64_t *end)
+static void rtsp_parse_time_range(const char *p, int64_t *start, int64_t *end)
 {
     char buf[256];
+    int64_t range_start, range_end;
 
     p += strspn(p, SPACE_CHARS);
-    if (!av_stristart(p, "npt=", &p))
-        return;
-
     *start = AV_NOPTS_VALUE;
     *end = AV_NOPTS_VALUE;
 
-    get_word_sep(buf, sizeof(buf), "-", &p);
-    if (av_parse_time(start, buf, 1) < 0)
-        return;
-    if (*p == '-') {
+    if (av_stristart(p, "clock=", &p)) {
+        get_word_sep(buf, sizeof(buf), "-" SPACE_CHARS, &p);
+        if (rtsp_parse_clock_time(buf, &range_start) < 0)
+            return;
+        p += strspn(p, SPACE_CHARS);
+        if (*p != '-')
+            return;
         p++;
-        get_word_sep(buf, sizeof(buf), "-", &p);
-        if (av_parse_time(end, buf, 1) < 0)
-            av_log(NULL, AV_LOG_DEBUG, "Failed to parse interval end specification '%s'\n", buf);
+        get_word_sep(buf, sizeof(buf), ";" SPACE_CHARS, &p);
+        if (!buf[0]) {
+            *start = 0;
+            return;
+        }
+        if (rtsp_parse_clock_time(buf, &range_end) < 0 ||
+            range_end <= range_start)
+            return;
+        *start = 0;
+        *end = range_end - range_start;
+        return;
     }
+
+    if (!av_stristart(p, "npt=", &p) && !av_stristart(p, "npt:", &p))
+        return;
+
+    get_word_sep(buf, sizeof(buf), "-" SPACE_CHARS, &p);
+    if (!av_strcasecmp(buf, "now"))
+        range_start = 0;
+    else if (av_parse_time(&range_start, buf, 1) < 0)
+        return;
+    p += strspn(p, SPACE_CHARS);
+    if (*p != '-')
+        return;
+    p++;
+    get_word_sep(buf, sizeof(buf), ";" SPACE_CHARS, &p);
+    if (!buf[0]) {
+        *start = range_start;
+        return;
+    }
+    if (av_parse_time(&range_end, buf, 1) < 0 || range_end < range_start)
+        return;
+    *start = range_start;
+    *end = range_end;
 }
 
 static int get_sockaddr(AVFormatContext *s,
@@ -661,7 +700,7 @@ static void sdp_parse_line(AVFormatContext *s, SDPParseState *s1,
             int64_t start, end;
 
             // this is so that seeking on a streamed file can work.
-            rtsp_parse_range_npt(p, &start, &end);
+            rtsp_parse_time_range(p, &start, &end);
             s->start_time = start;
             /* AV_NOPTS_VALUE means live broadcast (and can't seek) */
             if (end != AV_NOPTS_VALUE)
@@ -681,8 +720,17 @@ static void sdp_parse_line(AVFormatContext *s, SDPParseState *s1,
                 rt->transport = RTSP_TRANSPORT_RDT;
         } else if (av_strstart(p, "SampleRate:integer;", &p) &&
                    s->nb_streams > 0) {
-            st = s->streams[s->nb_streams - 1];
-            st->codecpar->sample_rate = atoi(p);
+            long sample_rate;
+
+            errno = 0;
+            sample_rate = strtol(p, NULL, 10);
+            if (errno == ERANGE || sample_rate <= 0 || sample_rate > INT_MAX) {
+                av_log(s, AV_LOG_WARNING,
+                       "Invalid SampleRate %ld in SDP, ignoring\n", sample_rate);
+            } else {
+                st = s->streams[s->nb_streams - 1];
+                st->codecpar->sample_rate = sample_rate;
+            }
         } else if (av_strstart(p, "crypto:", &p) && s->nb_streams > 0) {
             // RFC 4568
             rtsp_st = rt->rtsp_streams[rt->nb_rtsp_streams - 1];
@@ -734,7 +782,7 @@ static void sdp_parse_line(AVFormatContext *s, SDPParseState *s1,
             if (s->nb_streams > 0) {
                 rtsp_st = rt->rtsp_streams[rt->nb_rtsp_streams - 1];
 
-                if (rt->server_type == RTSP_SERVER_REAL)
+                if (rt->server_type == RTSP_SERVER_REAL && rtsp_st->stream_index >= 0)
                     ff_real_parse_sdp_a_line(s, rtsp_st->stream_index, p);
 
                 if (rtsp_st->dynamic_handler &&
@@ -790,8 +838,13 @@ int ff_sdp_parse(AVFormatContext *s, const char *content)
         av_freep(&s1->default_exclude_source_addrs[i]);
     av_freep(&s1->default_exclude_source_addrs);
 
-    if (s->duration == AV_NOPTS_VALUE)
+    s->ctx_flags |= AVFMTCTX_LIVE_STATUS_KNOWN;
+    if (s->duration == AV_NOPTS_VALUE) {
+        s->ctx_flags |= AVFMTCTX_LIVE;
         s->ctx_flags |= AVFMTCTX_UNSEEKABLE;
+    } else {
+        s->ctx_flags &= ~(AVFMTCTX_LIVE | AVFMTCTX_UNSEEKABLE);
+    }
 
     return 0;
 }
@@ -916,10 +969,17 @@ int ff_rtsp_open_transport_ctx(AVFormatContext *s, RTSPStream *rtsp_st)
                                               rtsp_st->dynamic_protocol_context,
                                               rtsp_st->dynamic_handler);
         }
-        if (rtsp_st->crypto_suite[0])
-            ff_rtp_parse_set_crypto(rtsp_st->transport_priv,
-                                    rtsp_st->crypto_suite,
-                                    rtsp_st->crypto_params);
+        if (rtsp_st->crypto_suite[0]) {
+            int ret = ff_rtp_parse_set_crypto(rtsp_st->transport_priv,
+                                              rtsp_st->crypto_suite,
+                                              rtsp_st->crypto_params);
+            if (ret < 0) {
+                av_log(s, AV_LOG_ERROR,
+                       "SRTP setup failed for suite '%s'\n",
+                       rtsp_st->crypto_suite);
+                return ret;
+            }
+        }
     }
 
     return 0;
@@ -1152,7 +1212,7 @@ void ff_rtsp_parse_line(AVFormatContext *s,
     } else if (av_stristart(p, "CSeq:", &p)) {
         reply->seq = strtol(p, NULL, 10);
     } else if (av_stristart(p, "Range:", &p)) {
-        rtsp_parse_range_npt(p, &reply->range_start, &reply->range_end);
+        rtsp_parse_time_range(p, &reply->range_start, &reply->range_end);
     } else if (av_stristart(p, "RealChallenge1:", &p)) {
         p += strspn(p, SPACE_CHARS);
         av_strlcpy(reply->real_challenge, p, sizeof(reply->real_challenge));
@@ -1242,6 +1302,7 @@ start:
     request = 0;
     content = NULL;
     memset(reply, 0, sizeof(*reply));
+    reply->range_start = reply->range_end = AV_NOPTS_VALUE;
 
     /* parse reply (XXX: use buffers) */
     rt->last_reply[0] = '\0';
@@ -1362,6 +1423,18 @@ start:
     if (rt->seq != reply->seq) {
         av_log(s, AV_LOG_WARNING, "CSeq %d expected, %d received.\n",
             rt->seq, reply->seq);
+        /* At close time, drain stale async replies - e.g. queued keepalive
+         * OPTIONS or GET_PARAMETER responses - until the expected CSeq shows
+         * up.  Otherwise ff_rtsp_send_cmd("TEARDOWN") in rtsp_read_close()
+         * is satisfied by a queued keepalive reply, leaving the TEARDOWN
+         * 200 OK unread so the server never frees the session.  Only done
+         * while teardown_deadline bounds the wait; every other synchronous
+         * command keeps accepting a mismatching reply. */
+        if (rt->teardown_deadline) {
+            if (content_ptr)
+                av_freep(content_ptr);
+            goto start;
+        }
     }
 
     /* EOS */
@@ -1453,6 +1526,8 @@ int ff_rtsp_send_cmd_with_content_async(AVFormatContext *s,
 
     if (!rt->rtsp_hd_out)
         return AVERROR(ENOTCONN);
+    if (strpbrk(url, "\r\n"))
+        return AVERROR(EINVAL);
 
     /* Add in RTSP headers */
     out_buf = buf;
@@ -1868,6 +1943,45 @@ void ff_rtsp_close_connections(AVFormatContext *s)
     ffurl_closep(&rt->rtsp_hd);
 }
 
+static int rtsp_url_same_origin(const char *url1, const char *url2)
+{
+    char proto1[128], proto2[128];
+    char host1[1024], host2[1024];
+    int port1, port2;
+
+    av_url_split(proto1, sizeof(proto1), NULL, 0, host1, sizeof(host1),
+                 &port1, NULL, 0, url1);
+    av_url_split(proto2, sizeof(proto2), NULL, 0, host2, sizeof(host2),
+                 &port2, NULL, 0, url2);
+
+    if (!proto1[0] || !proto2[0] || !host1[0] || !host2[0])
+        return 0;
+
+    if (port1 < 0)
+        port1 = !av_strcasecmp(proto1, "rtsps") ? RTSPS_DEFAULT_PORT
+                                                : RTSP_DEFAULT_PORT;
+    if (port2 < 0)
+        port2 = !av_strcasecmp(proto2, "rtsps") ? RTSPS_DEFAULT_PORT
+                                                : RTSP_DEFAULT_PORT;
+
+    return !av_strcasecmp(proto1, proto2) &&
+           !av_strcasecmp(host1, host2) &&
+           port1 == port2;
+}
+
+static int rtsp_control_interrupt_cb(void *opaque)
+{
+    AVFormatContext *s = opaque;
+    RTSPState *rt = s->priv_data;
+
+    /* While closing, a pending user interrupt must not prevent TEARDOWN from
+     * being sent and its reply from being read; bound the wait instead. */
+    if (rt->teardown_deadline)
+        return av_gettime_relative() >= rt->teardown_deadline;
+
+    return ff_check_interrupt(&s->interrupt_callback);
+}
+
 int ff_rtsp_connect(AVFormatContext *s)
 {
     RTSPState *rt = s->priv_data;
@@ -1877,6 +1991,7 @@ int ff_rtsp_connect(AVFormatContext *s)
     int port, err, tcp_fd;
     RTSPMessageHeader reply1, *reply = &reply1;
     int lower_transport_mask = 0;
+    int redirects = 0;
     int default_port = RTSP_DEFAULT_PORT;
     int https_tunnel = 0;
     char real_challenge[64] = "";
@@ -1884,6 +1999,8 @@ int ff_rtsp_connect(AVFormatContext *s)
     socklen_t peer_len = sizeof(peer);
 
     rt->stored_msg.expected_seq = -1;
+    rt->control_interrupt_cb.callback = rtsp_control_interrupt_cb;
+    rt->control_interrupt_cb.opaque   = s;
     if (rt->rtp_port_max < rt->rtp_port_min) {
         av_log(s, AV_LOG_ERROR, "Invalid UDP port range, max port %d less "
                                 "than min port %d\n", rt->rtp_port_max,
@@ -1891,8 +2008,8 @@ int ff_rtsp_connect(AVFormatContext *s)
         return AVERROR(EINVAL);
     }
 
-    if (!ff_network_init())
-        return AVERROR(EIO);
+    if ((err = ff_network_init()) < 0)
+        return err;
 
     if (s->max_delay < 0) /* Not set by the caller */
         s->max_delay = s->iformat ? DEFAULT_REORDERING_DELAY : 0;
@@ -1975,7 +2092,7 @@ redirect:
 
         /* GET requests */
         if (ffurl_alloc(&rt->rtsp_hd, httpname, AVIO_FLAG_READ,
-                        &s->interrupt_callback) < 0) {
+                        &rt->control_interrupt_cb) < 0) {
             av_dict_free(&options);
             err = AVERROR(EIO);
             goto fail;
@@ -2017,7 +2134,7 @@ redirect:
 
         /* POST requests */
         if (ffurl_alloc(&rt->rtsp_hd_out, httpname, AVIO_FLAG_WRITE,
-                        &s->interrupt_callback) < 0 ) {
+                        &rt->control_interrupt_cb) < 0 ) {
             av_dict_free(&options);
             err = AVERROR(EIO);
             goto fail;
@@ -2078,7 +2195,7 @@ redirect:
                     host, port,
                     "?timeout=%"PRId64, rt->stimeout);
         if ((ret = ffurl_open_whitelist(&rt->rtsp_hd, tcpname, AVIO_FLAG_READ_WRITE,
-                       &s->interrupt_callback, &proto_opts, s->protocol_whitelist, s->protocol_blacklist, NULL)) < 0) {
+                       &rt->control_interrupt_cb, &proto_opts, s->protocol_whitelist, s->protocol_blacklist, NULL)) < 0) {
             av_dict_free(&proto_opts);
             err = ret;
             goto fail;
@@ -2181,7 +2298,18 @@ redirect:
     ff_rtsp_close_streams(s);
     ff_rtsp_close_connections(s);
     if (reply->status_code >=300 && reply->status_code < 400 && s->iformat) {
-        int ret = ff_format_check_set_url(s, reply->location);
+        int ret;
+
+        if (redirects++ >= 8 /* MAX_RTSP_REDIRECTS */) {
+            av_log(s, AV_LOG_ERROR, "Too many RTSP redirects\n");
+            err = AVERROR(EIO);
+            goto fail2;
+        }
+        if (!rtsp_url_same_origin(s->url, reply->location)) {
+            memset(rt->auth, 0, sizeof(rt->auth));
+            memset(&rt->auth_state, 0, sizeof(rt->auth_state));
+        }
+        ret = ff_format_check_set_url(s, reply->location);
         if (ret < 0) {
             err = ret;
             goto fail2;
@@ -2579,8 +2707,8 @@ static int sdp_read_header(AVFormatContext *s)
     char url[MAX_URL_SIZE];
     AVBPrint bp;
 
-    if (!ff_network_init())
-        return AVERROR(EIO);
+    if ((err = ff_network_init()) < 0)
+        return err;
 
     if (s->max_delay < 0) /* Not set by the caller */
         s->max_delay = DEFAULT_REORDERING_DELAY;
@@ -2706,8 +2834,8 @@ static int rtp_read_header(AVFormatContext *s)
     AVBPrint sdp;
     AVDictionary *opts = NULL;
 
-    if (!ff_network_init())
-        return AVERROR(EIO);
+    if ((ret = ff_network_init()) < 0)
+        return ret;
 
     opts = map_to_opts(rt);
     ret = ffurl_open_whitelist(&in, s->url, AVIO_FLAG_READ,

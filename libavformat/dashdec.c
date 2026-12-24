@@ -34,6 +34,7 @@
 #include "url.h"
 
 #define INITIAL_BUFFER_SIZE 32768
+#define MAX_TIMELINE_SEGMENTS (1 << 24)
 
 struct fragment {
     int64_t url_offset;
@@ -169,15 +170,18 @@ typedef struct DASHContext {
 
 } DASHContext;
 
-static int ishttp(char *url)
+static int ishttp(const char *url)
 {
     const char *proto_name = avio_find_protocol_name(url);
     return proto_name && av_strstart(proto_name, "http", NULL);
 }
 
-static int aligned(int val)
+static int add_url_size(int *url_size, uint64_t len)
 {
-    return ((val + 0x3F) >> 6) << 6;
+    if (len > INT_MAX - 0x3F - *url_size)
+        return AVERROR(ERANGE);
+    *url_size = FFALIGN(*url_size + len, 64);
+    return 0;
 }
 
 static int64_t get_current_time_in_sec(void)
@@ -356,19 +360,21 @@ static void free_timelines_list(struct representation *pls)
     pls->n_timelines = 0;
 }
 
+static void close_component(struct representation *pls)
+{
+    avformat_close_input(&pls->ctx);
+    av_freep(&pls->pb.pub.buffer);
+    ff_format_io_close(pls->parent, &pls->input);
+}
+
 static void free_representation(struct representation *pls)
 {
+    close_component(pls);
     free_fragment_list(pls);
     free_timelines_list(pls);
     free_fragment(&pls->cur_seg);
     free_fragment(&pls->init_section);
     av_freep(&pls->init_sec_buf);
-    av_freep(&pls->pb.pub.buffer);
-    ff_format_io_close(pls->parent, &pls->input);
-    if (pls->ctx) {
-        pls->ctx->pb = NULL;
-        avformat_close_input(&pls->ctx);
-    }
 
     av_freep(&pls->assoc_stream);
     av_freep(&pls->url_template);
@@ -454,9 +460,11 @@ static int open_url(AVFormatContext *s, AVIOContext **pb, const char *url,
     else if (strcmp(proto_name, "file") || !strncmp(url, "file,", 5))
         return AVERROR_INVALIDDATA;
 
-    av_freep(pb);
-    av_dict_copy(&tmp, *opts, 0);
-    av_dict_copy(&tmp, opts2, 0);
+    ret = av_dict_copy(&tmp, *opts, 0);
+    if (ret >= 0)
+        ret = av_dict_copy(&tmp, opts2, 0);
+    if (ret < 0)
+        goto end;
     ret = s->io_open(s, pb, url, AVIO_FLAG_READ, &tmp);
     if (ret >= 0) {
         // update cookies on http response with setcookies.
@@ -471,11 +479,11 @@ static int open_url(AVFormatContext *s, AVIOContext **pb, const char *url,
 
     }
 
-    av_dict_free(&tmp);
-
     if (is_http)
         *is_http = av_strstart(proto_name, "http", NULL);
 
+end:
+    av_dict_free(&tmp);
     return ret;
 }
 
@@ -589,7 +597,7 @@ static enum AVMediaType get_content_type(xmlNodePtr node)
     return type;
 }
 
-static struct fragment *get_fragment(char *range)
+static struct fragment *get_fragment(AVFormatContext *s, char *range)
 {
     struct fragment *seg = av_mallocz(sizeof(struct fragment));
 
@@ -600,6 +608,11 @@ static struct fragment *get_fragment(char *range)
     if (range) {
         char *str_end_offset;
         char *str_offset = av_strtok(range, "-", &str_end_offset);
+        if (!str_offset || !str_end_offset) {
+            av_log(s, AV_LOG_WARNING, "%s will get invalid range\n", range);
+            av_freep(&seg);
+            return NULL;
+        }
         seg->url_offset = strtoll(str_offset, NULL, 10);
         seg->size = strtoll(str_end_offset, NULL, 10) - seg->url_offset + 1;
     }
@@ -625,7 +638,7 @@ static int parse_manifest_segmenturlnode(AVFormatContext *s, struct representati
         range_val = xmlGetProp(fragmenturl_node, "range");
         if (initialization_val || range_val) {
             free_fragment(&rep->init_section);
-            rep->init_section = get_fragment(range_val);
+            rep->init_section = get_fragment(s, range_val);
             xmlFree(range_val);
             if (!rep->init_section) {
                 xmlFree(initialization_val);
@@ -646,7 +659,7 @@ static int parse_manifest_segmenturlnode(AVFormatContext *s, struct representati
         media_val = xmlGetProp(fragmenturl_node, "media");
         range_val = xmlGetProp(fragmenturl_node, "mediaRange");
         if (media_val || range_val) {
-            struct fragment *seg = get_fragment(range_val);
+            struct fragment *seg = get_fragment(s, range_val);
             xmlFree(range_val);
             if (!seg) {
                 xmlFree(media_val);
@@ -690,8 +703,8 @@ static int parse_manifest_segmenttimeline(AVFormatContext *s, struct representat
             val = xmlGetProp(fragment_timeline_node, attr->name);
 
             if (!val) {
-                av_log(s, AV_LOG_WARNING, "parse_manifest_segmenttimeline attr->name = %s val is NULL\n", attr->name);
-                continue;
+                av_free(tml);
+                return AVERROR(ENOMEM);
             }
 
             if (!av_strcasecmp(attr->name, "t")) {
@@ -718,7 +731,6 @@ static int resolve_content_path(AVFormatContext *s, const char *url, int *max_ur
 {
     char *tmp_str = NULL;
     char *path = NULL;
-    char *mpdName = NULL;
     xmlNodePtr node = NULL;
     char *baseurl = NULL;
     char *root_url = NULL;
@@ -731,13 +743,14 @@ static int resolve_content_path(AVFormatContext *s, const char *url, int *max_ur
     int updated = 0;
     int size = 0;
     int i;
-    int tmp_max_url_size = strlen(url);
+    int tmp_max_url_size = 0;
+    uint64_t url_len = strlen(url);
 
     for (i = n_baseurl_nodes-1; i >= 0 ; i--) {
         text = xmlNodeGetContent(baseurl_nodes[i]);
         if (!text)
             continue;
-        tmp_max_url_size += strlen(text);
+        url_len += strlen(text);
         if (ishttp(text)) {
             xmlFree(text);
             break;
@@ -745,32 +758,33 @@ static int resolve_content_path(AVFormatContext *s, const char *url, int *max_ur
         xmlFree(text);
     }
 
-    tmp_max_url_size = aligned(tmp_max_url_size);
-    text = av_mallocz(tmp_max_url_size + 1);
-    if (!text) {
-        updated = AVERROR(ENOMEM);
+    updated = add_url_size(&tmp_max_url_size, url_len);
+    if (updated < 0)
         goto end;
-    }
-    av_strlcpy(text, url, strlen(url)+1);
-    tmp = text;
-    while (mpdName = av_strtok(tmp, "/", &tmp))  {
-        size = strlen(mpdName);
-    }
-    av_free(text);
-
     path = av_mallocz(tmp_max_url_size + 2);
-    tmp_str = av_mallocz(tmp_max_url_size);
+    tmp_str = av_mallocz(tmp_max_url_size + 2);
     if (!tmp_str || !path) {
         updated = AVERROR(ENOMEM);
         goto end;
     }
 
-    av_strlcpy (path, url, strlen(url) - size + 1);
+    if (ishttp(url)) {
+        const char *colon = strchr(url, ':');
+        if (colon && colon[1] == '/' && colon[2] == '/') {
+            updated = ff_make_absolute_url(path, tmp_max_url_size + 2, url, ".");
+            if (updated < 0)
+                goto end;
+        }
+    }
     for (rootId = n_baseurl_nodes - 1; rootId > 0; rootId --) {
         if (!(node = baseurl_nodes[rootId])) {
             continue;
         }
         text = xmlNodeGetContent(node);
+        if (!text) {
+            updated = AVERROR(ENOMEM);
+            goto end;
+        }
         if (ishttp(text)) {
             xmlFree(text);
             break;
@@ -780,15 +794,13 @@ static int resolve_content_path(AVFormatContext *s, const char *url, int *max_ur
 
     node = baseurl_nodes[rootId];
     baseurl = xmlNodeGetContent(node);
-    if (baseurl) {
-        size_t len = xmlStrlen(baseurl)+2;
-        char *tmp = xmlRealloc(baseurl, len);
-        if (!tmp) {
-            updated = AVERROR(ENOMEM);
-            goto end;
-        }
-        baseurl = tmp;
+    if (baseurl)
+        tmp = xmlRealloc(baseurl, xmlStrlen(baseurl) + 2);
+    if (!tmp) {
+        updated = AVERROR(ENOMEM);
+        goto end;
     }
+    baseurl = tmp;
     root_url = (av_strcasecmp(baseurl, "")) ? baseurl : path;
     if (node) {
         xmlChar *escaped = xmlEncodeSpecialChars(NULL, root_url);
@@ -806,7 +818,6 @@ static int resolve_content_path(AVFormatContext *s, const char *url, int *max_ur
 
     if (size > 0 && root_url[size - 1] != token) {
         av_strlcat(root_url, "/", size + 2);
-        size += 2;
     }
 
     for (i = 0; i < n_baseurl_nodes; ++i) {
@@ -817,7 +828,7 @@ static int resolve_content_path(AVFormatContext *s, const char *url, int *max_ur
         if (text && !av_strstart(text, "/", NULL)) {
             memset(tmp_str, 0, strlen(tmp_str));
             if (!ishttp(text) && isRootHttp) {
-                av_strlcpy(tmp_str, root_url, size + 1);
+                av_strlcpy(tmp_str, root_url, tmp_max_url_size + 2);
             }
             start = (text[0] == token);
             if (start && av_stristr(tmp_str, text)) {
@@ -830,7 +841,7 @@ static int resolve_content_path(AVFormatContext *s, const char *url, int *max_ur
                 p = strchr(p, '/');
                 memset(p + 1, 0, strlen(p));
             }
-            av_strlcat(tmp_str, text + start, tmp_max_url_size);
+            av_strlcat(tmp_str, text + start, tmp_max_url_size + 2);
             xmlFree(text);
             xmlChar* escaped = xmlEncodeSpecialChars(NULL, tmp_str);
             if (!escaped) {
@@ -840,6 +851,8 @@ static int resolve_content_path(AVFormatContext *s, const char *url, int *max_ur
             xmlNodeSetContent(baseurl_nodes[i], escaped);
             updated = 1;
             xmlFree(escaped);
+        } else {
+            xmlFree(text);
         }
     }
 
@@ -972,10 +985,12 @@ static int parse_manifest_representation(AVFormatContext *s, const char *url,
     baseurl_nodes[3] = representation_baseurl_node;
 
     ret = resolve_content_path(s, url, &c->max_url_size, baseurl_nodes, 4);
-    c->max_url_size = aligned(c->max_url_size
-                              + (rep->id ? strlen(rep->id) : 0)
-                              + (rep_bandwidth_val ? strlen(rep_bandwidth_val) : 0));
-    if (ret == AVERROR(ENOMEM) || ret == 0)
+    if (ret <= 0)
+        goto free;
+    ret = add_url_size(&c->max_url_size,
+                       (rep->id ? strlen(rep->id) : 0) +
+                       (rep_bandwidth_val ? strlen(rep_bandwidth_val) : 0));
+    if (ret < 0)
         goto free;
     if (representation_segmenttemplate_node || fragment_template_node || period_segmenttemplate_node) {
         fragment_timeline_node = NULL;
@@ -992,7 +1007,11 @@ static int parse_manifest_representation(AVFormatContext *s, const char *url,
                 xmlFree(val);
                 goto enomem;
             }
-            c->max_url_size = aligned(c->max_url_size  + strlen(val));
+            ret = add_url_size(&c->max_url_size, strlen(val));
+            if (ret < 0) {
+                xmlFree(val);
+                goto free;
+            }
             rep->init_section->url = get_content_url(baseurl_nodes, 4,
                                                      c->max_url_size, rep->id,
                                                      rep_bandwidth_val, val);
@@ -1003,7 +1022,11 @@ static int parse_manifest_representation(AVFormatContext *s, const char *url,
         }
         val = get_val_from_nodes_tab(fragment_templates_tab, 4, "media");
         if (val) {
-            c->max_url_size = aligned(c->max_url_size  + strlen(val));
+            ret = add_url_size(&c->max_url_size, strlen(val));
+            if (ret < 0) {
+                xmlFree(val);
+                goto free;
+            }
             rep->url_template = get_content_url(baseurl_nodes, 4,
                                                 c->max_url_size, rep->id,
                                                 rep_bandwidth_val, val);
@@ -1105,6 +1128,16 @@ static int parse_manifest_representation(AVFormatContext *s, const char *url,
         av_log(s, AV_LOG_ERROR, "Unknown format of Representation node id '%s' \n",
                rep->id ? rep->id : "");
         goto free;
+    }
+
+    int64_t nb_timeline_segments = 0;
+    for (int i = 0; i < rep->n_timelines; i++) {
+        nb_timeline_segments += av_clip64(rep->timelines[i]->repeat, 0, INT_MAX) + 1;
+        if (nb_timeline_segments > MAX_TIMELINE_SEGMENTS) {
+            av_log(s, AV_LOG_ERROR, "Too many segments in SegmentTimeline\n");
+            ret = AVERROR_INVALIDDATA;
+            goto free;
+        }
     }
 
     if (rep->fragment_duration > 0 && !rep->fragment_timescale)
@@ -1297,6 +1330,12 @@ static int parse_manifest(AVFormatContext *s, const char *url, AVIOContext *in)
 
     if (av_opt_get(in, "location", AV_OPT_SEARCH_CHILDREN, (uint8_t**)&c->base_url) < 0)
         c->base_url = av_strdup(url);
+    if (!c->base_url) {
+        if (close_in)
+            ff_format_io_close(s, &in);
+        return AVERROR(ENOMEM);
+    }
+    url = c->base_url;
 
     av_bprint_init(&buf, 0, INT_MAX); // xmlReadMemory uses integer bufsize
 
@@ -1325,6 +1364,7 @@ static int parse_manifest(AVFormatContext *s, const char *url, AVIOContext *in)
             goto cleanup;
         }
 
+        c->is_live = 0;
         val = xmlGetProp(node, "type");
         if (!val) {
             av_log(s, AV_LOG_ERROR, "Unable to parse '%s' - missing type attrib\n", url);
@@ -1338,6 +1378,10 @@ static int parse_manifest(AVFormatContext *s, const char *url, AVIOContext *in)
         attr = node->properties;
         while (attr) {
             val = xmlGetProp(node, attr->name);
+            if (!val) {
+                ret = AVERROR(ENOMEM);
+                goto cleanup;
+            }
 
             if (!av_strcasecmp(attr->name, "availabilityStartTime")) {
                 c->availability_start_time = get_utc_date_time_insec(s, val);
@@ -1384,6 +1428,10 @@ static int parse_manifest(AVFormatContext *s, const char *url, AVIOContext *in)
                 attr = node->properties;
                 while (attr) {
                     val = xmlGetProp(node, attr->name);
+                    if (!val) {
+                        ret = AVERROR(ENOMEM);
+                        goto cleanup;
+                    }
                     if (!av_strcasecmp(attr->name, "duration")) {
                         period_duration_sec = get_duration_insec(s, val);
                     } else if (!av_strcasecmp(attr->name, "start")) {
@@ -1498,8 +1546,7 @@ static int64_t calc_max_seg_no(struct representation *pls, DASHContext *c)
         num = pls->first_seq_no + pls->n_timelines - 1;
         for (i = 0; i < pls->n_timelines; i++) {
             if (pls->timelines[i]->repeat == -1) {
-                int length_of_each_segment = pls->timelines[i]->duration / pls->fragment_timescale;
-                num =  c->period_duration / length_of_each_segment;
+                num = pls->timelines[i]->duration ? av_rescale(c->period_duration, pls->fragment_timescale, pls->timelines[i]->duration) : pls->first_seq_no;
             } else {
                 num += pls->timelines[i]->repeat;
             }
@@ -1533,8 +1580,11 @@ static void move_segments(struct representation *rep_src, struct representation 
         free_fragment_list(rep_dest);
         if (rep_src->start_number > (rep_dest->start_number + rep_dest->n_fragments))
             rep_dest->cur_seq_no = 0;
-        else
+        else {
             rep_dest->cur_seq_no += rep_src->start_number - rep_dest->start_number;
+            if (rep_dest->cur_seq_no < 0)
+                rep_dest->cur_seq_no = 0;
+        }
         rep_dest->fragments    = rep_src->fragments;
         rep_dest->n_fragments  = rep_src->n_fragments;
         rep_dest->parent  = rep_src->parent;
@@ -1544,6 +1594,19 @@ static void move_segments(struct representation *rep_src, struct representation 
     }
 }
 
+static void update_live_status(AVFormatContext *s)
+{
+    DASHContext *c = s->priv_data;
+
+    s->ctx_flags &= ~(AVFMTCTX_LIVE | AVFMTCTX_UNSEEKABLE);
+    s->ctx_flags |= AVFMTCTX_LIVE_STATUS_KNOWN;
+    if (c->is_live) {
+        s->ctx_flags |= AVFMTCTX_LIVE | AVFMTCTX_UNSEEKABLE;
+        s->duration = AV_NOPTS_VALUE;
+    } else {
+        s->duration = (int64_t)c->media_presentation_duration * AV_TIME_BASE;
+    }
+}
 
 static int refresh_manifest(AVFormatContext *s)
 {
@@ -1557,6 +1620,8 @@ static int refresh_manifest(AVFormatContext *s)
     int n_subtitles = c->n_subtitles;
     struct representation **subtitles = c->subtitles;
     char *base_url = c->base_url;
+    int is_live = c->is_live;
+    uint64_t media_presentation_duration = c->media_presentation_duration;
 
     c->base_url = NULL;
     c->n_videos = 0;
@@ -1573,25 +1638,28 @@ static int refresh_manifest(AVFormatContext *s)
         av_log(c, AV_LOG_ERROR,
                "new manifest has mismatched no. of video representations, %d -> %d\n",
                n_videos, c->n_videos);
-        return AVERROR_INVALIDDATA;
+        ret = AVERROR_INVALIDDATA;
+        goto finish;
     }
     if (c->n_audios != n_audios) {
         av_log(c, AV_LOG_ERROR,
                "new manifest has mismatched no. of audio representations, %d -> %d\n",
                n_audios, c->n_audios);
-        return AVERROR_INVALIDDATA;
+        ret = AVERROR_INVALIDDATA;
+        goto finish;
     }
     if (c->n_subtitles != n_subtitles) {
         av_log(c, AV_LOG_ERROR,
                "new manifest has mismatched no. of subtitles representations, %d -> %d\n",
                n_subtitles, c->n_subtitles);
-        return AVERROR_INVALIDDATA;
+        ret = AVERROR_INVALIDDATA;
+        goto finish;
     }
 
     for (i = 0; i < n_videos; i++) {
         struct representation *cur_video = videos[i];
         struct representation *ccur_video = c->videos[i];
-        if (cur_video->timelines) {
+        if (cur_video->timelines && cur_video->fragment_timescale > 0) {
             // calc current time
             int64_t currentTime = get_segment_start_time_based_on_timeline(cur_video, cur_video->cur_seq_no) / cur_video->fragment_timescale;
             // update segments
@@ -1607,7 +1675,7 @@ static int refresh_manifest(AVFormatContext *s)
     for (i = 0; i < n_audios; i++) {
         struct representation *cur_audio = audios[i];
         struct representation *ccur_audio = c->audios[i];
-        if (cur_audio->timelines) {
+        if (cur_audio->timelines && cur_audio->fragment_timescale > 0) {
             // calc current time
             int64_t currentTime = get_segment_start_time_based_on_timeline(cur_audio, cur_audio->cur_seq_no) / cur_audio->fragment_timescale;
             // update segments
@@ -1623,10 +1691,12 @@ static int refresh_manifest(AVFormatContext *s)
 
 finish:
     // restore context
-    if (c->base_url)
+    if (!ret && c->base_url) {
         av_free(base_url);
-    else
+    } else {
+        av_freep(&c->base_url);
         c->base_url  = base_url;
+    }
 
     if (c->subtitles)
         free_subtitle_list(c);
@@ -1641,10 +1711,16 @@ finish:
     c->audios = audios;
     c->n_videos = n_videos;
     c->videos = videos;
+    if (!ret) {
+        update_live_status(s);
+    } else {
+        c->is_live = is_live;
+        c->media_presentation_duration = media_presentation_duration;
+    }
     return ret;
 }
 
-static struct fragment *get_current_fragment(struct representation *pls)
+static struct fragment *get_current_fragment(struct representation *pls, int *err)
 {
     int64_t min_seq_no = 0;
     int64_t max_seq_no = 0;
@@ -1653,8 +1729,13 @@ static struct fragment *get_current_fragment(struct representation *pls)
     DASHContext *c = pls->parent->priv_data;
     int reload_count = 0;
 
-    while (( !ff_check_interrupt(c->interrupt_callback)&& pls->n_fragments > 0)) {
-        if (pls->cur_seq_no < pls->n_fragments) {
+    *err = AVERROR_EOF;
+    for (;;) {
+        if (ff_check_interrupt(c->interrupt_callback))
+            goto interrupted;
+        if (!pls->n_fragments)
+            break;
+        if (pls->cur_seq_no >= 0 && pls->cur_seq_no < pls->n_fragments) {
             seg_ptr = pls->fragments[pls->cur_seq_no];
             seg = av_mallocz(sizeof(struct fragment));
             if (!seg) {
@@ -1675,7 +1756,8 @@ static struct fragment *get_current_fragment(struct representation *pls)
                        c->max_reload, pls->cur_seq_no);
                 return NULL;
             }
-            refresh_manifest(pls->parent);
+            if (refresh_manifest(pls->parent) == AVERROR_EXIT)
+                goto interrupted;
         } else {
             break;
         }
@@ -1684,9 +1766,9 @@ static struct fragment *get_current_fragment(struct representation *pls)
         min_seq_no = calc_min_seg_no(pls->parent, pls);
         max_seq_no = calc_max_seg_no(pls, c);
 
-        if (pls->timelines || pls->fragments) {
-            refresh_manifest(pls->parent);
-        }
+        if ((pls->timelines || pls->fragments) &&
+            refresh_manifest(pls->parent) == AVERROR_EXIT)
+            goto interrupted;
         if (pls->cur_seq_no <= min_seq_no) {
             av_log(pls->parent, AV_LOG_VERBOSE, "old fragment: cur[%"PRId64"] min[%"PRId64"] max[%"PRId64"]\n", (int64_t)pls->cur_seq_no, min_seq_no, max_seq_no);
             pls->cur_seq_no = calc_cur_seg_no(pls->parent, pls);
@@ -1732,6 +1814,10 @@ static struct fragment *get_current_fragment(struct representation *pls)
     }
 
     return seg;
+
+interrupted:
+    *err = AVERROR_EXIT;
+    return NULL;
 }
 
 static int read_from_url(struct representation *pls, struct fragment *seg,
@@ -1740,14 +1826,23 @@ static int read_from_url(struct representation *pls, struct fragment *seg,
     int ret;
 
     /* limit read if the fragment was only a part of a file */
-    if (seg->size >= 0)
+    if (seg->size >= 0) {
         buf_size = FFMIN(buf_size, pls->cur_seg_size - pls->cur_seg_offset);
+        if (buf_size <= 0)
+            return AVERROR_EOF;
+    }
 
     ret = avio_read(pls->input, buf, buf_size);
     if (ret > 0)
         pls->cur_seg_offset += ret;
 
     return ret;
+}
+
+static int is_single_file(const struct representation *pls)
+{
+    return pls->n_fragments == 1 && !pls->init_section &&
+           pls->fragments[0]->size < 0;
 }
 
 static int open_input(DASHContext *c, struct representation *pls, struct fragment *seg)
@@ -1767,7 +1862,17 @@ static int open_input(DASHContext *c, struct representation *pls, struct fragmen
          * (if this is in fact a HTTP request) */
         av_dict_set_int(&opts, "offset", seg->url_offset, 0);
         av_dict_set_int(&opts, "end_offset", seg->url_offset + seg->size, 0);
+    } else if (!c->is_live && is_single_file(pls)) {
+        /* Read headers from each representation without starting an
+         * unbounded transfer for every track in the manifest. */
+        ret = av_dict_set_int(&opts, "initial_request_size", 128 * 1024, 0);
+        if (ret < 0)
+            goto cleanup;
     }
+    /* Do not make the persistent options non-seekable: a dynamic manifest
+     * may become static while it is open. */
+    if (c->is_live)
+        av_dict_set(&opts, "seekable", "0", 0);
 
     ff_make_absolute_url(url, c->max_url_size, c->base_url, seg->url);
     av_log(pls->parent, AV_LOG_VERBOSE, "DASH request for url '%s', offset %"PRId64"\n",
@@ -1847,11 +1952,9 @@ static int read_data(void *opaque, uint8_t *buf, int buf_size)
 restart:
     if (!v->input) {
         free_fragment(&v->cur_seg);
-        v->cur_seg = get_current_fragment(v);
-        if (!v->cur_seg) {
-            ret = AVERROR_EOF;
+        v->cur_seg = get_current_fragment(v, &ret);
+        if (!v->cur_seg)
             goto end;
-        }
 
         /* load/update Media Initialization Section, if any */
         ret = update_init_section(v);
@@ -1860,7 +1963,7 @@ restart:
 
         ret = open_input(c, v, v->cur_seg);
         if (ret < 0) {
-            if (ff_check_interrupt(c->interrupt_callback)) {
+            if (ret == AVERROR_EXIT || ff_check_interrupt(c->interrupt_callback)) {
                 ret = AVERROR_EXIT;
                 goto end;
             }
@@ -1881,7 +1984,7 @@ restart:
     if (v->init_sec_buf_read_offset < v->init_sec_data_len) {
         /* Push init section out first before first actual fragment */
         int copy_size = FFMIN(v->init_sec_data_len - v->init_sec_buf_read_offset, buf_size);
-        memcpy(buf, v->init_sec_buf, copy_size);
+        memcpy(buf, v->init_sec_buf + v->init_sec_buf_read_offset, copy_size);
         v->init_sec_buf_read_offset += copy_size;
         ret = copy_size;
         goto end;
@@ -1889,14 +1992,12 @@ restart:
 
     /* check the v->cur_seg, if it is null, get current and double check if the new v->cur_seg*/
     if (!v->cur_seg) {
-        v->cur_seg = get_current_fragment(v);
-    }
-    if (!v->cur_seg) {
-        ret = AVERROR_EOF;
-        goto end;
+        v->cur_seg = get_current_fragment(v, &ret);
+        if (!v->cur_seg)
+            goto end;
     }
     ret = read_from_url(v, v->cur_seg, buf, buf_size);
-    if (ret > 0)
+    if (ret > 0 || ret == AVERROR_EXIT)
         goto end;
 
     if (c->is_live || v->cur_seq_no < v->last_seq_no) {
@@ -1919,90 +2020,103 @@ static int nested_io_open(AVFormatContext *s, AVIOContext **pb, const char *url,
     return AVERROR(EPERM);
 }
 
-static void close_demux_for_component(struct representation *pls)
+static int component_has_stream_headers(const AVFormatContext *ctx)
 {
-    /* note: the internal buffer could have changed */
-    av_freep(&pls->pb.pub.buffer);
-    memset(&pls->pb, 0x00, sizeof(pls->pb));
-    pls->ctx->pb = NULL;
-    avformat_close_input(&pls->ctx);
+    if (ctx->ctx_flags & AVFMTCTX_NOHEADER || !ctx->nb_streams)
+        return 0;
+
+    for (unsigned i = 0; i < ctx->nb_streams; i++) {
+        const AVCodecParameters *par = ctx->streams[i]->codecpar;
+
+        if (par->codec_id == AV_CODEC_ID_NONE)
+            return 0;
+        if (par->codec_type == AVMEDIA_TYPE_VIDEO &&
+            (!par->width || !par->height))
+            return 0;
+        if (par->codec_type == AVMEDIA_TYPE_AUDIO &&
+            (!par->sample_rate || !par->ch_layout.nb_channels))
+            return 0;
+    }
+
+    return 1;
 }
 
 static int reopen_demux_for_component(AVFormatContext *s, struct representation *pls)
 {
     DASHContext *c = s->priv_data;
-    const AVInputFormat *in_fmt = NULL;
-    AVDictionary  *in_fmt_opts = NULL;
-    uint8_t *avio_ctx_buffer  = NULL;
-    int ret = 0, i;
+    int single_file = !c->is_live && is_single_file(pls);
+    AVDictionary *opts = NULL;
+    AVFormatContext *ctx;
+    int ret;
 
-    if (pls->ctx) {
-        close_demux_for_component(pls);
-    }
+    close_component(pls);
+    if (ff_check_interrupt(&s->interrupt_callback))
+        return AVERROR_EXIT;
 
-    if (ff_check_interrupt(&s->interrupt_callback)) {
-        ret = AVERROR_EXIT;
-        goto fail;
-    }
+    ctx = avformat_alloc_context();
+    if (!ctx)
+        return AVERROR(ENOMEM);
 
-    if (!(pls->ctx = avformat_alloc_context())) {
-        ret = AVERROR(ENOMEM);
-        goto fail;
-    }
-
-    avio_ctx_buffer  = av_malloc(INITIAL_BUFFER_SIZE);
-    if (!avio_ctx_buffer ) {
-        ret = AVERROR(ENOMEM);
-        avformat_free_context(pls->ctx);
-        pls->ctx = NULL;
-        goto fail;
-    }
-    ffio_init_context(&pls->pb, avio_ctx_buffer, INITIAL_BUFFER_SIZE, 0,
-                      pls, read_data, NULL, c->is_live ? NULL : seek_data);
-    pls->pb.pub.seekable = 0;
-
-    if ((ret = ff_copy_whiteblacklists(pls->ctx, s)) < 0)
-        goto fail;
-
-    pls->ctx->flags = AVFMT_FLAG_CUSTOM_IO;
-    pls->ctx->probesize = s->probesize > 0 ? s->probesize : 1024 * 4;
-    pls->ctx->max_analyze_duration = s->max_analyze_duration > 0 ? s->max_analyze_duration : 4 * AV_TIME_BASE;
-    pls->ctx->interrupt_callback = s->interrupt_callback;
-    ret = av_probe_input_buffer(&pls->pb.pub, &in_fmt, "", NULL, 0, 0);
-    if (ret < 0) {
-        av_log(s, AV_LOG_ERROR, "Error when loading first fragment of playlist\n");
-        avformat_free_context(pls->ctx);
-        pls->ctx = NULL;
-        goto fail;
-    }
-
-    pls->ctx->pb = &pls->pb.pub;
-    pls->ctx->io_open  = nested_io_open;
-
-    if (c->cenc_decryption_key)
-        av_dict_set(&in_fmt_opts, "decryption_key", c->cenc_decryption_key, 0);
-    if (c->cenc_decryption_keys)
-        av_dict_set(&in_fmt_opts, "decryption_keys", c->cenc_decryption_keys, 0);
-
-    // provide additional information from mpd if available
-    ret = avformat_open_input(&pls->ctx, "", in_fmt, &in_fmt_opts); //pls->init_section->url
-    av_dict_free(&in_fmt_opts);
+    ret = ff_copy_whiteblacklists(ctx, s);
     if (ret < 0)
-        goto fail;
+        goto end;
+
+    if (single_file) {
+        ret = open_input(c, pls, pls->fragments[0]);
+        if (ret < 0)
+            goto end;
+        ctx->pb = pls->input;
+    } else {
+        uint8_t *avio_ctx_buffer = av_malloc(INITIAL_BUFFER_SIZE);
+        if (!avio_ctx_buffer) {
+            ret = AVERROR(ENOMEM);
+            goto end;
+        }
+        ffio_init_context(&pls->pb, avio_ctx_buffer, INITIAL_BUFFER_SIZE, 0,
+                          pls, read_data, NULL, c->is_live ? NULL : seek_data);
+        ctx->pb = &pls->pb.pub;
+        ctx->pb->seekable = 0;
+    }
+
+    ctx->flags = AVFMT_FLAG_CUSTOM_IO;
+    ctx->probesize = s->probesize > 0 ? s->probesize : 4096;
+    ctx->max_analyze_duration = s->max_analyze_duration > 0 ?
+                                s->max_analyze_duration : 4 * AV_TIME_BASE;
+    ctx->interrupt_callback = s->interrupt_callback;
+    ctx->io_open = nested_io_open;
+
+    ret = av_dict_set(&opts, "decryption_key", c->cenc_decryption_key, 0);
+    if (ret < 0)
+        goto end;
+    ret = av_dict_set(&opts, "decryption_keys", c->cenc_decryption_keys, 0);
+    if (ret < 0)
+        goto end;
+
+    ff_copy_cenc_key_callback(ctx, s);
+    ret = avformat_open_input(&ctx, "", NULL, &opts);
+    if (ret < 0)
+        goto end;
     if (pls->n_fragments) {
 #if FF_API_R_FRAME_RATE
         if (pls->framerate.den) {
-            for (i = 0; i < pls->ctx->nb_streams; i++)
-                pls->ctx->streams[i]->r_frame_rate = pls->framerate;
+            for (unsigned i = 0; i < ctx->nb_streams; i++)
+                ctx->streams[i]->r_frame_rate = pls->framerate;
         }
 #endif
-        ret = avformat_find_stream_info(pls->ctx, NULL);
-        if (ret < 0)
-            goto fail;
+        if (!single_file || !component_has_stream_headers(ctx))
+            ret = avformat_find_stream_info(ctx, NULL);
     }
 
-fail:
-    return ret;
+end:
+    av_dict_free(&opts);
+    if (ret < 0) {
+        avformat_close_input(&ctx);
+        close_component(pls);
+        return ret;
+    }
+
+    pls->ctx = ctx;
+    return 0;
 }
 
 static int open_demux_for_component(AVFormatContext *s, struct representation *pls)
@@ -2054,8 +2168,8 @@ static int open_demux_for_component(AVFormatContext *s, struct representation *p
 
         stg->id = s->nb_stream_groups;
 
-        for (int j = 0; j < istg->nb_streams; j++) {
-            AVStream *ist = istg->streams[j];
+        for (int j = 0; j < istg->nb_entries; j++) {
+            AVStream *ist = istg->entries[j]->stream;
             AVStream *st = s->streams[ist->index + pls->stream_index];
             ret = avformat_stream_group_add_stream(stg, st);
             if (ret < 0)
@@ -2149,13 +2263,7 @@ static int dash_read_header(AVFormatContext *s)
     if ((ret = parse_manifest(s, s->url, s->pb)) < 0)
         return ret;
 
-    /* If this isn't a live stream, fill the total duration of the
-     * stream. */
-    if (!c->is_live) {
-        s->duration = (int64_t) c->media_presentation_duration * AV_TIME_BASE;
-    } else {
-        av_dict_set(&c->avio_opts, "seekable", "0", 0);
-    }
+    update_live_status(s);
 
     if(c->n_videos)
         c->is_init_section_common_video = is_common_init_section_exist(c->videos, c->n_videos);
@@ -2273,7 +2381,7 @@ static int dash_read_header(AVFormatContext *s)
     for (i = 0; i < c->n_videos; i++) {
         struct representation *ref;
         rep = c->videos[i];
-        if (!rep->dependencyid || !rep->nb_assoc_stream)
+        if (!rep->dependencyid || !rep->codecs || !rep->nb_assoc_stream)
             continue;
         for (j = 0; j < c->n_videos; j++) {
             if (j == i)
@@ -2282,7 +2390,7 @@ static int dash_read_header(AVFormatContext *s)
             if (!ref->nb_assoc_stream)
                 continue;
             const AVDictionaryEntry *id = av_dict_get(ref->assoc_stream[0]->metadata, "id", NULL, AV_DICT_MATCH_CASE);
-            if (!strcmp(rep->dependencyid, id->value))
+            if (id && !strcmp(rep->dependencyid, id->value))
                 break;
         }
         if (j >= c->n_videos || !av_strstart(rep->codecs, "lvc1", NULL) ||
@@ -2300,51 +2408,65 @@ static int dash_read_header(AVFormatContext *s)
         if (ret < 0)
             return ret;
         stg->id = stg->index;
-        stg->params.layered_video->el_index = stg->nb_streams - 1;
+        stg->params.layered_video->el_index = stg->nb_entries - 1;
     }
 
     return 0;
 }
 
-static void recheck_discard_flags(AVFormatContext *s, struct representation **p, int n)
+static int component_needed(const struct representation *pls)
+{
+    if (!pls->nb_assoc_stream)
+        return 1;
+    for (int i = 0; i < pls->nb_assoc_stream; i++)
+        if (pls->assoc_stream[i]->discard < AVDISCARD_ALL)
+            return 1;
+    return 0;
+}
+
+static int recheck_discard_flags(AVFormatContext *s, struct representation **p, int n)
 {
     int i, j;
 
     for (i = 0; i < n; i++) {
         struct representation *pls = p[i];
-        int needed = !pls->nb_assoc_stream;
-
-        for (int j = 0; j < pls->nb_assoc_stream; j++)
-            needed |= pls->assoc_stream[j]->discard < AVDISCARD_ALL;
+        int needed = component_needed(pls);
 
         if (needed && !pls->ctx) {
+            int ret;
+
             pls->cur_seg_offset = 0;
             pls->init_sec_buf_read_offset = 0;
             /* Catch up */
             for (j = 0; j < n; j++) {
                 pls->cur_seq_no = FFMAX(pls->cur_seq_no, p[j]->cur_seq_no);
             }
-            reopen_demux_for_component(s, pls);
+            ret = reopen_demux_for_component(s, pls);
+            if (ret == AVERROR_EXIT)
+                return ret;
+            if (ret < 0)
+                continue;
             av_log(s, AV_LOG_INFO, "Now receiving stream_index %d\n", pls->stream_index);
         } else if (!needed && pls->ctx) {
-            close_demux_for_component(pls);
-            ff_format_io_close(pls->parent, &pls->input);
+            close_component(pls);
             av_log(s, AV_LOG_INFO, "No longer receiving stream_index %d\n", pls->stream_index);
         }
     }
+    return 0;
 }
 
 static int dash_read_packet(AVFormatContext *s, AVPacket *pkt)
 {
     DASHContext *c = s->priv_data;
-    int ret = 0, i;
+    int ret, i;
     int64_t mints = 0;
     struct representation *cur = NULL;
     struct representation *rep = NULL;
 
-    recheck_discard_flags(s, c->videos, c->n_videos);
-    recheck_discard_flags(s, c->audios, c->n_audios);
-    recheck_discard_flags(s, c->subtitles, c->n_subtitles);
+    if ((ret = recheck_discard_flags(s, c->videos, c->n_videos)) < 0 ||
+        (ret = recheck_discard_flags(s, c->audios, c->n_audios)) < 0 ||
+        (ret = recheck_discard_flags(s, c->subtitles, c->n_subtitles)) < 0)
+        return ret;
 
     for (i = 0; i < c->n_videos; i++) {
         rep = c->videos[i];
@@ -2376,9 +2498,11 @@ static int dash_read_packet(AVFormatContext *s, AVPacket *pkt)
     }
 
     if (!cur) {
-        return AVERROR_INVALIDDATA;
+        return AVERROR_EOF;
     }
-    while (!ff_check_interrupt(c->interrupt_callback) && !ret) {
+    while (!ret) {
+        if (ff_check_interrupt(c->interrupt_callback))
+            return AVERROR_EXIT;
         ret = av_read_frame(cur->ctx, pkt);
         if (ret >= 0) {
             /* If we got a packet, return it */
@@ -2386,15 +2510,23 @@ static int dash_read_packet(AVFormatContext *s, AVPacket *pkt)
             pkt->stream_index += cur->stream_index;
             return 0;
         }
+        if (ret == AVERROR_EXIT)
+            return ret;
         if (cur->is_restart_needed) {
             cur->cur_seg_offset = 0;
             cur->init_sec_buf_read_offset = 0;
             cur->is_restart_needed = 0;
-            ff_format_io_close(cur->parent, &cur->input);
             ret = reopen_demux_for_component(s, cur);
+        } else if (ret == AVERROR_EOF) {
+            close_component(cur);
+            av_log(s, AV_LOG_DEBUG, "EOF on stream_index %d\n", cur->stream_index);
+            // prevent recheck_discard_flags() from re-enabling the component
+            for (int i = 0; i < cur->nb_assoc_stream; i++)
+                cur->assoc_stream[i]->discard = AVDISCARD_ALL;
+            return FFERROR_REDO;
         }
     }
-    return AVERROR_EOF;
+    return ret;
 }
 
 static int dash_close(AVFormatContext *s)
@@ -2422,13 +2554,27 @@ static int dash_seek(AVFormatContext *s, struct representation *pls, int64_t see
     if (pls->n_fragments == 1) {
         pls->cur_timestamp = 0;
         pls->cur_seg_offset = 0;
-        if (dry_run)
+        /* Seek only selected single files. They have no segment number to
+         * save for later, so newly selected files need an open here. */
+        if (is_single_file(pls)) {
+            if (!component_needed(pls)) {
+                close_component(pls);
+                return 0;
+            }
+        } else if (dry_run) {
             return 0;
-        ff_read_frame_flush(pls->ctx);
-        return av_seek_frame(pls->ctx, -1, seek_pos_msec * 1000, flags);
+        }
+        /* Components opened while the manifest was dynamic have no seek
+         * callback. Reopen them once the manifest becomes static. */
+        if (!pls->ctx || !pls->ctx->pb->seek) {
+            pls->init_sec_buf_read_offset = 0;
+            ret = reopen_demux_for_component(s, pls);
+            if (ret < 0)
+                return ret;
+        }
+        return av_seek_frame(pls->ctx, -1,
+                             av_rescale(seek_pos_msec, AV_TIME_BASE, 1000), flags);
     }
-
-    ff_format_io_close(pls->parent, &pls->input);
 
     // find the nearest fragment
     if (pls->n_timelines > 0 && pls->fragment_timescale > 0) {
@@ -2460,6 +2606,7 @@ set_seq_num:
                (int64_t)pls->cur_seq_no);
     } else if (pls->fragment_duration > 0) {
         pls->cur_seq_no = pls->first_seq_no + ((seek_pos_msec * pls->fragment_timescale) / pls->fragment_duration) / 1000;
+        pls->cur_seq_no = FFMAX(pls->cur_seq_no, pls->first_seq_no);
     } else {
         av_log(pls->parent, AV_LOG_ERROR, "dash_seek missing timeline or fragment_duration\n");
         pls->cur_seq_no = pls->first_seq_no;
@@ -2476,14 +2623,17 @@ static int dash_read_seek(AVFormatContext *s, int stream_index, int64_t timestam
 {
     int ret = 0, i;
     DASHContext *c = s->priv_data;
-    int64_t seek_pos_msec = av_rescale_rnd(timestamp, 1000,
-                                           s->streams[stream_index]->time_base.den,
-                                           flags & AVSEEK_FLAG_BACKWARD ?
-                                           AV_ROUND_DOWN : AV_ROUND_UP);
+    int64_t seek_pos_msec;
+
     if ((flags & AVSEEK_FLAG_BYTE) || c->is_live)
         return AVERROR(ENOSYS);
 
-    /* Seek in discarded streams with dry_run=1 to avoid reopening them */
+    seek_pos_msec = av_rescale_q_rnd(timestamp, s->streams[stream_index]->time_base,
+                                   (AVRational) { 1, 1000 },
+                                   flags & AVSEEK_FLAG_BACKWARD ?
+                                   AV_ROUND_DOWN : AV_ROUND_UP);
+
+    /* Update the seek position of closed representations as well. */
     for (i = 0; i < c->n_videos; i++) {
         if (!ret)
             ret = dash_seek(s, c->videos[i], seek_pos_msec, flags, !c->videos[i]->ctx);
@@ -2524,9 +2674,10 @@ static int dash_probe(const AVProbeData *p)
 static const AVOption dash_options[] = {
     {"allowed_extensions", "List of file extensions that dash is allowed to access",
         OFFSET(allowed_extensions), AV_OPT_TYPE_STRING,
-        {.str = "aac,m4a,m4s,m4v,mov,mp4,webm,ts"},
+        {.str = "aac,cmfa,cmfv,m4a,m4s,m4v,mov,mp4,webm,ts"},
         INT_MIN, INT_MAX, FLAGS},
     { "cenc_decryption_key", "Media default decryption key (hex)", OFFSET(cenc_decryption_key), AV_OPT_TYPE_STRING, {.str = NULL}, INT_MIN, INT_MAX, .flags = FLAGS },
+    { "decryption_keys", "Media decryption keys by KID (hex)", OFFSET(cenc_decryption_keys), AV_OPT_TYPE_STRING, {.str = NULL}, INT_MIN, INT_MAX, .flags = FLAGS },
     { "cenc_decryption_keys", "Media decryption keys by KID (hex)", OFFSET(cenc_decryption_keys), AV_OPT_TYPE_STRING, {.str = NULL}, INT_MIN, INT_MAX, .flags = FLAGS },
     { "max_reload", "Maximum number of manifest reloads in get_current_fragment() before giving up",
         OFFSET(max_reload), AV_OPT_TYPE_INT, { .i64 = 100 }, 0, INT_MAX, FLAGS },

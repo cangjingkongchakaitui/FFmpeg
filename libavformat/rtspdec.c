@@ -59,12 +59,26 @@ static const struct RTSPStatusMessage {
     { 0,                          "NULL"                             }
 };
 
+/* Upper bound on the whole close-time TEARDOWN exchange. */
+#define RTSP_TEARDOWN_TIMEOUT (500 * 1000)
+
 static int rtsp_read_close(AVFormatContext *s)
 {
     RTSPState *rt = s->priv_data;
 
-    if (!(rt->rtsp_flags & RTSP_FLAG_LISTEN))
-        ff_rtsp_send_cmd_async(s, "TEARDOWN", rt->control_uri, NULL);
+    if (!(rt->rtsp_flags & RTSP_FLAG_LISTEN)) {
+        /* Arm the deadline consulted by the control connection's interrupt
+         * callback, which every nested URLContext (tls, http, httpproxy, tcp)
+         * inherited.  A pending user interrupt (Ctrl-C) is thus ignored on the
+         * whole transport stack until the deadline expires, so TEARDOWN goes
+         * out and its reply can be read.  It stays armed for the connection
+         * shutdown below, which keeps the total close time bounded.  The
+         * command is sent synchronously so the 200 OK is consumed and the
+         * server releases the session. */
+        rt->teardown_deadline = av_gettime_relative() + RTSP_TEARDOWN_TIMEOUT;
+        ff_rtsp_send_cmd(s, "TEARDOWN", rt->control_uri, NULL,
+                         &(RTSPMessageHeader){0}, NULL);
+    }
 
     ff_rtsp_close_streams(s);
     ff_rtsp_close_connections(s);
@@ -574,6 +588,14 @@ static int rtsp_read_play(AVFormatContext *s)
         if (reply->status_code != RTSP_STATUS_OK) {
             return ff_rtsp_averror(reply->status_code, -1);
         }
+        if ((s->ctx_flags & AVFMTCTX_LIVE) &&
+            reply->range_start != AV_NOPTS_VALUE &&
+            reply->range_end != AV_NOPTS_VALUE &&
+            reply->range_end >= reply->range_start) {
+            s->duration = reply->range_end - reply->range_start;
+            s->ctx_flags &= ~(AVFMTCTX_LIVE | AVFMTCTX_UNSEEKABLE);
+            s->ctx_flags |= AVFMTCTX_LIVE_STATUS_KNOWN;
+        }
         if (rt->transport == RTSP_TRANSPORT_RTP &&
             reply->range_start != AV_NOPTS_VALUE) {
             for (i = 0; i < rt->nb_rtsp_streams; i++) {
@@ -770,8 +792,8 @@ static int rtsp_listen(AVFormatContext *s)
     int ret;
     enum RTSPMethod methodcode;
 
-    if (!ff_network_init())
-        return AVERROR(EIO);
+    if ((ret = ff_network_init()) < 0)
+        return ret;
 
     /* extract hostname and port */
     av_url_split(proto, sizeof(proto), auth, sizeof(auth), host, sizeof(host),

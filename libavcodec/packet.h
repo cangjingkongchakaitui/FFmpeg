@@ -384,6 +384,20 @@ enum AVPacketSideDataType {
     AV_PKT_DATA_HEVC_CONF,
 
     /**
+     * Parameters describing how to combine this gain map with its base image
+     * to form an alternate rendition. The payload is the AVGainMapParams
+     * struct defined in libavutil/gain_map.h.
+     */
+    AV_PKT_DATA_GAIN_MAP_PARAMS,
+
+    /**
+     * Original HDR10+ SMPTE ST 2094-40 payload, including the complete
+     * ITU-T T.35 header. This can accompany AV_PKT_DATA_DYNAMIC_HDR10_PLUS
+     * so bitstream writers can preserve the source representation.
+     */
+    AV_PKT_DATA_HDR10_PLUS_ITU_T35,
+
+    /**
      * The number of side data types.
      * This is not part of the public API/ABI in the sense that it may
      * change when new side data types are added.
@@ -393,6 +407,8 @@ enum AVPacketSideDataType {
      */
     AV_PKT_DATA_NB
 };
+
+#define AV_HAVE_HEVC_CONF_SIDE_DATA 1
 
 /**
  * This structure stores auxiliary information for decoding, presenting, or
