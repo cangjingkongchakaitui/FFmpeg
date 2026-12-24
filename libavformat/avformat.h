@@ -1136,6 +1136,8 @@ enum AVStreamGroupParamsType {
     AV_STREAM_GROUP_PARAMS_DOLBY_VISION,
 };
 
+#define AV_HAVE_DOLBY_VISION_STREAM_GROUP 1
+
 struct AVIAMFAudioElement;
 struct AVIAMFMixPresentation;
 
@@ -1271,6 +1273,12 @@ typedef struct AVProgram {
                                          seek function will fail. For some
                                          network protocols (e.g. HLS), this can
                                          change dynamically at runtime. */
+#define AVFMTCTX_LIVE          0x0004 /**< signal that the stream is live. Only
+                                         meaningful when
+                                         AVFMTCTX_LIVE_STATUS_KNOWN is set. */
+#define AVFMTCTX_LIVE_STATUS_KNOWN 0x0008 /**< signal that the demuxer has
+                                               determined whether the stream is
+                                               live. */
 
 typedef struct AVChapter {
     int64_t id;             ///< unique ID to identify the chapter
@@ -2767,7 +2775,7 @@ int av_write_uncoded_frame_query(AVFormatContext *s, int stream_index);
  * May only be called after a successful call to avformat_write_header.
  *
  * @param s media file handle
- * @return 0 if OK, AVERROR_xxx on error
+ * @return >=0 if OK, AVERROR_xxx on error
  */
 int av_write_trailer(AVFormatContext *s);
 
